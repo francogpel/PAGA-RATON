@@ -72,18 +72,24 @@ app.use((req, res, next) => {
 // LÍMITE DE PEDIDOS POR IP (en memoria; alcanza para una sola instancia)
 // Render está detrás de Cloudflare: la IP real viene en cf-connecting-ip.
 // ═══════════════════════════════════════════════════════════════════════════════
-function limitePorIp(maximo, ventanaMs) {
+const ipDe = req => req.get("cf-connecting-ip") || req.ip || "?";
+
+// clave: por qué se cuenta (la IP, o el uid en las rutas con sesión).
+// soloSi: si se pasa, solo suman los pedidos cuya respuesta cumpla la condición.
+function limitePorIp(maximo, ventanaMs, { clave = ipDe, soloSi = null } = {}) {
   const hits = new Map();
   setInterval(() => {
     const ahora = Date.now();
     for (const [ip, h] of hits) if (h.hasta <= ahora) hits.delete(ip);
   }, ventanaMs).unref();
   return (req, res, next) => {
-    const ip = req.get("cf-connecting-ip") || req.ip || "?";
+    const k = clave(req);
     const ahora = Date.now();
-    let h = hits.get(ip);
-    if (!h || h.hasta <= ahora) { h = { n: 0, hasta: ahora + ventanaMs }; hits.set(ip, h); }
-    if (++h.n > maximo) {
+    let h = hits.get(k);
+    if (!h || h.hasta <= ahora) { h = { n: 0, hasta: ahora + ventanaMs }; hits.set(k, h); }
+    if (soloSi) res.on("finish", () => { if (soloSi(res)) h.n++; });
+    else h.n++;
+    if (h.n > maximo) {
       res.setHeader("Retry-After", Math.ceil((h.hasta - ahora) / 1000));
       return res.status(429).json({ error: "Demasiados pedidos. Esperá un minuto y volvé a intentar." });
     }
@@ -94,6 +100,14 @@ app.use("/api/csp-report",        limitePorIp(30, 60_000));
 app.use("/api/rooms/:roomId/pay", limitePorIp(30, 60_000));
 app.use("/api/webhook",           limitePorIp(300, 60_000));
 app.use("/api/",                  limitePorIp(600, 60_000));
+
+// Salas que no existen: mirar una sala real no suma, probar códigos al voleo sí.
+const limiteSalasInexistentes = limitePorIp(60, 60_000, { soloSi: res => res.statusCode === 404 });
+
+// Por cuenta (van DESPUÉS de requireAdmin): cambiar de IP no los esquiva.
+const porCuenta = { clave: req => req.user.uid };
+const limiteCrearSalas = limitePorIp(30, 3600_000, porCuenta);
+const limiteConexionMp = limitePorIp(30, 3600_000, porCuenta);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // BLOQUE 0: PROXY DEL MANEJADOR DE AUTENTICACIÓN
@@ -273,9 +287,26 @@ for (const nombre of ["id", "roomId", "participantId"]) {
 
 // Registro de auditoría: quién hizo qué y desde dónde. Nunca bloquea la
 // respuesta y nunca guarda tokens.
+//
+// Los eventos que puede disparar cualquiera sin cuenta tienen un tope por hora:
+// cada registro es una escritura de Firestore, y sin tope alcanzaba con mandar
+// avisos falsos para agotar la cuota diaria y dejar la app sin guardar pagos.
+const EVENTOS_CON_TOPE = new Set(["csp_violacion", "webhook_firma", "webhook_rechazado", "oauth_state_invalido", "panel_admin_denegado"]);
+const TOPE_POR_HORA = 100;
+const usoDelTope = new Map();
+function superaElTope(evento) {
+  if (!EVENTOS_CON_TOPE.has(evento)) return false;
+  const ahora = Date.now();
+  let u = usoDelTope.get(evento);
+  if (!u || u.hasta <= ahora) { u = { n: 0, hasta: ahora + 3600_000 }; usoDelTope.set(evento, u); }
+  if (++u.n === TOPE_POR_HORA + 1)
+    console.warn(`⚠️  Más de ${TOPE_POR_HORA} eventos "${evento}" en una hora: se dejan de guardar hasta la próxima. Puede ser un ataque.`);
+  return u.n > TOPE_POR_HORA;
+}
+
 function audit(evento, datos = {}, req = null) {
-  if (!db) return;
-  const ip = req ? (req.get("cf-connecting-ip") || req.ip || "") : "";
+  if (!db || superaElTope(evento)) return;
+  const ip = req ? ipDe(req) : "";
   auditCol().add({ evento, ...datos, ip, fecha: new Date().toISOString() })
     .catch(err => console.error("No se pudo escribir el log de auditoría:", err.message));
 }
@@ -367,7 +398,16 @@ async function renovarTokenMp(ref, data) {
       expiresAt:    Date.now() + (Number(t.expires_in) > 0 ? Number(t.expires_in) * 1000 : MP_TOKEN_VIDA_MS),
       renovadoEn:   new Date().toISOString(),
     };
-    await ref.set(nuevo);
+    // Solo si la conexión sigue siendo la misma: si mientras tanto desconectó o
+    // conectó otra cuenta, guardar esto reviviría un token que ya no quiere.
+    const vigente = await db.runTransaction(async t => {
+      const snap = await t.get(ref);
+      const actual = snap.exists ? snap.data() : null;
+      if (actual?.refreshToken !== data.refreshToken) return actual;
+      t.set(ref, nuevo);
+      return nuevo;
+    });
+    if (vigente !== nuevo) return vigente;
     audit("mp_token_renovado", { uid: ref.id, mpUserId: data.userId || "" });
     return nuevo;
   } catch (err) {
@@ -425,17 +465,36 @@ async function migrarTokensDeSalas() {
 migrarTokensDeSalas();
 
 // Marca un participante como pagado dentro de una transacción: si llegan dos
-// pagos juntos, ninguno pisa al otro.
+// pagos juntos, ninguno pisa al otro. Devuelve la sala, si este pedido fue el
+// que la cambió y con qué pago figuraba antes el participante.
 async function marcarPagado(ref, participantId, paymentId) {
   return db.runTransaction(async t => {
     const snap = await t.get(ref);
     if (!snap.exists) return null;
     const room = snap.data();
+    const antes = room.participants.find(p => p.id === participantId);
+    if (!antes || antes.paid) return { room, cambio: false, pagoPrevio: antes?.paymentId || null };
     const participants = room.participants.map(p =>
       p.id === participantId && !p.paid
         ? { ...p, paid: true, paymentId, paidAt: new Date().toISOString() } : p);
     t.update(ref, { participants });
-    return { ...room, participants };
+    return { room: { ...room, participants }, cambio: true, pagoPrevio: null };
+  });
+}
+
+// Un pago que Mercado Pago devolvió, anuló o le descontó al organizador por un
+// contracargo deja de contar. Solo si el participante figura con ESE pago: uno
+// posterior, o en efectivo, no se toca.
+const ESTADOS_REVERTIDOS = new Set(["refunded", "charged_back", "cancelled"]);
+async function revertirPago(ref, paymentId) {
+  return db.runTransaction(async t => {
+    const snap = await t.get(ref);
+    if (!snap.exists) return null;
+    const participante = snap.data().participants.find(p => p.paid && p.paymentId === paymentId);
+    if (!participante) return null;
+    t.update(ref, { participants: snap.data().participants.map(p =>
+      p.id === participante.id ? { ...p, paid: false, paymentId: null, paidAt: null } : p) });
+    return participante.id;
   });
 }
 
@@ -463,7 +522,7 @@ app.get("/api/config", (req, res) => {
 });
 
 // Obtener una sala por su ID (público — los participantes la usan sin login)
-app.get("/api/rooms/:id", async (req, res) => {
+app.get("/api/rooms/:id", limiteSalasInexistentes, async (req, res) => {
   try {
     const doc = await roomsCol().doc(req.params.id).get();
     if (!doc.exists) return res.status(404).json({ error: "Sala no encontrada" });
@@ -486,7 +545,7 @@ app.get("/api/rooms/:id", async (req, res) => {
 //    terminar una autorización con SU cuenta de MP poniendo el uid de otro
 //    organizador: los cobros de esa persona pasaban a su cuenta.
 const STATE_VIGENCIA_MS = 10 * 60 * 1000;
-app.get("/api/mp-oauth/url", requireAdmin, async (req, res) => {
+app.get("/api/mp-oauth/url", requireAdmin, limiteConexionMp, async (req, res) => {
   const clientId = process.env.MP_CLIENT_ID || "";
   if (!clientId) return res.status(500).json({ error: "MP_CLIENT_ID no configurado en .env" });
   try {
@@ -592,8 +651,12 @@ app.get("/api/mp-oauth/status", requireAdmin, async (req, res) => {
 });
 
 // Desconectar MP
-app.post("/api/mp-oauth/disconnect", requireAdmin, async (req, res) => {
-  try { await tokensCol().doc(req.user.uid).delete(); } catch {}
+app.post("/api/mp-oauth/disconnect", requireAdmin, limiteConexionMp, async (req, res) => {
+  try { await tokensCol().doc(req.user.uid).delete(); }
+  catch (err) {
+    console.error("Error desconectando MP:", err);
+    return res.status(500).json({ error: "No se pudo desconectar Mercado Pago. Probá de nuevo." });
+  }
   audit("mp_desconectado", { uid: req.user.uid }, req);
   res.json({ ok: true });
 });
@@ -686,7 +749,7 @@ function validarSala(body) {
 }
 
 // Crear sala (queda guardada en Firestore, asociada al admin)
-app.post("/api/rooms", requireAdmin, async (req, res) => {
+app.post("/api/rooms", requireAdmin, limiteCrearSalas, async (req, res) => {
   const { sala, error } = validarSala(req.body);
   if (error) return res.status(400).json({ error });
   const { title, total, participants } = sala;
@@ -728,25 +791,6 @@ app.post("/api/rooms", requireAdmin, async (req, res) => {
   }
 });
 
-// Actualizar alias mostrado de la sala
-app.patch("/api/rooms/:id/alias", requireAdmin, async (req, res) => {
-  try {
-    const ref = roomsCol().doc(req.params.id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ error: "Sala no encontrada" });
-    if (doc.data().adminUid !== req.user.uid) return res.status(403).json({ error: "No autorizado" });
-    const alias = typeof req.body.alias === "string" ? req.body.alias.trim() : "";
-    if (alias.length > 60) return res.status(400).json({ error: "El alias es muy largo" });
-    await ref.update({ mpAlias: alias });
-    const updated = (await ref.get()).data();
-    res.json(safeRoom(updated));
-  } catch (err) {
-    console.error("Error actualizando alias:", err);
-    res.status(500).json({ error: "Error del servidor" });
-  }
-});
-
-// Marcar participante como pagado en efectivo (solo admin)
 // ═══════════════════════════════════════════════════════════════════════════════
 // Eliminar una sala.
 // Solo la puede borrar el admin que la creó, y solo mientras NADIE haya pagado:
@@ -755,21 +799,20 @@ app.patch("/api/rooms/:id/alias", requireAdmin, async (req, res) => {
 app.delete("/api/rooms/:id", requireAdmin, async (req, res) => {
   try {
     const ref = roomsCol().doc(req.params.id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ error: "Sala no encontrada" });
-
-    const room = doc.data();
-    if (room.adminUid !== req.user.uid)
-      return res.status(403).json({ error: "Esta sala no es tuya" });
-
-    const conPagos = Array.isArray(room.participants) && room.participants.some(p => p.paid);
-    if (conPagos)
-      return res.status(409).json({
-        error: "Esta sala ya tiene pagos registrados: queda como constancia y no se puede eliminar.",
-      });
-
-    await ref.delete();
-    audit("sala_borrada", { uid: req.user.uid, sala: req.params.id, titulo: room.title }, req);
+    // En una transacción: si entra un pago mientras se borra, se vuelve a mirar
+    // y la sala no se pierde.
+    const r = await db.runTransaction(async t => {
+      const doc = await t.get(ref);
+      if (!doc.exists) return { status: 404, error: "Sala no encontrada" };
+      const room = doc.data();
+      if (room.adminUid !== req.user.uid) return { status: 403, error: "Esta sala no es tuya" };
+      if (Array.isArray(room.participants) && room.participants.some(p => p.paid))
+        return { status: 409, error: "Esta sala ya tiene pagos registrados: queda como constancia y no se puede eliminar." };
+      t.delete(ref);
+      return { titulo: room.title };
+    });
+    if (r.error) return res.status(r.status).json({ error: r.error });
+    audit("sala_borrada", { uid: req.user.uid, sala: req.params.id, titulo: r.titulo }, req);
     res.json({ ok: true, id: req.params.id });
   } catch (err) {
     console.error("Error eliminando sala:", err);
@@ -777,16 +820,17 @@ app.delete("/api/rooms/:id", requireAdmin, async (req, res) => {
   }
 });
 
+// Marcar participante como pagado en efectivo (solo admin)
 app.post("/api/rooms/:roomId/mark-paid/:participantId", requireAdmin, async (req, res) => {
   try {
     const ref = roomsCol().doc(req.params.roomId);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: "Sala no encontrada" });
     if (doc.data().adminUid !== req.user.uid) return res.status(403).json({ error: "No autorizado" });
-    const room = await marcarPagado(ref, req.params.participantId, "efectivo");
-    if (!room) return res.status(404).json({ error: "Sala no encontrada" });
-    audit("pago_efectivo", { uid: req.user.uid, sala: req.params.roomId, participante: req.params.participantId }, req);
-    res.json(safeRoom(room));
+    const r = await marcarPagado(ref, req.params.participantId, "efectivo");
+    if (!r) return res.status(404).json({ error: "Sala no encontrada" });
+    if (r.cambio) audit("pago_efectivo", { uid: req.user.uid, sala: req.params.roomId, participante: req.params.participantId }, req);
+    res.json(safeRoom(r.room));
   } catch (err) {
     console.error("Error marcando pago:", err);
     res.status(500).json({ error: "Error del servidor" });
@@ -916,6 +960,11 @@ app.post("/api/webhook", async (req, res) => {
       audit("webhook_rechazado", { motivo: "pago_no_visible_para_el_organizador", sala: roomId, pago: paymentId }, req);
       return res.sendStatus(200);
     }
+    if (ESTADOS_REVERTIDOS.has(info.status)) {
+      const revertido = await revertirPago(ref, paymentId);
+      if (revertido) audit("pago_revertido", { sala: roomId, participante: revertido, pago: paymentId, estado: info.status }, req);
+      return res.sendStatus(200);
+    }
     if (info.status !== "approved") return res.sendStatus(200);
 
     const [refRoom, participantId] = String(info.external_reference || "").split(":");
@@ -934,7 +983,14 @@ app.post("/api/webhook", async (req, res) => {
       return res.sendStatus(200);
     }
 
-    await marcarPagado(ref, participantId, paymentId);
+    const r = await marcarPagado(ref, participantId, paymentId);
+    if (!r?.cambio) {
+      // Mismo pago avisado otra vez: nada que hacer. Otro pago: pagó dos veces
+      // (o ya había dado efectivo) y al organizador le toca devolver uno.
+      if (r && r.pagoPrevio !== paymentId)
+        audit("pago_duplicado", { sala: roomId, participante: participantId, pago: paymentId, pagoPrevio: r.pagoPrevio }, req);
+      return res.sendStatus(200);
+    }
     audit("pago_confirmado", { sala: roomId, participante: participantId, pago: paymentId, monto: info.transaction_amount }, req);
     console.log(`✅ Pago confirmado en Firestore: sala ${roomId} — participante ${participantId}`);
     res.sendStatus(200);

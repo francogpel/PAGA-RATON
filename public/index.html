@@ -737,7 +737,13 @@ async function connectMercadoPago(){
     else alert(data.error||"No se pudo obtener el link de Mercado Pago");
   }catch{ alert("Error al conectar con Mercado Pago."); }
 }
-async function disconnectMP(){ try{ await authFetch("/api/mp-oauth/disconnect",{method:"POST"}); }catch{} S.mpStatus={connected:false}; render(); }
+async function disconnectMP(){
+  try{
+    const res=await authFetch("/api/mp-oauth/disconnect",{method:"POST"});
+    if(!res.ok) throw new Error();
+    S.mpStatus={connected:false}; render();
+  }catch{ alert("No se pudo desconectar Mercado Pago. Probá de nuevo."); }
+}
 
 function polar(cx,cy,r,deg){const a=(deg-90)*Math.PI/180;return[cx+r*Math.cos(a),cy+r*Math.sin(a)];}
 function slicePath(cx,cy,r,ri,s,e){
@@ -1676,6 +1682,12 @@ function renderAdminList(){
   if(el) el.innerHTML=adminListHTML();
 }
 
+// El nombre lo elige cada usuario. Si empieza con = + - @ Excel lo ejecutaría
+// como fórmula al abrir el archivo: el apóstrofo hace que lo trate como texto.
+function celdaCSV(v){
+  const s=String(v).replace(/"/g,'""');
+  return `"${/^[=+\-@\t\r]/.test(s)?"'":""}${s}"`;
+}
 function exportAdminUsersCSV(){
   const lista=S.adminUsers||[];
   if(!lista.length) return;
@@ -1684,7 +1696,7 @@ function exportAdminUsersCSV(){
     u.displayName, u.email, u.provider, fmtFecha(u.createdAt), fmtFechaHora(u.lastSignIn),
     String(u.roomsCreated), u.mpConnected?(u.mpNickname||"Conectado"):"Sin conectar",
   ]));
-  const csv="﻿"+filas.map(f=>f.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(",")).join("\n");
+  const csv="﻿"+filas.map(f=>f.map(celdaCSV).join(",")).join("\n");
   const blob=new Blob([csv],{type:"text/csv;charset=utf-8"});
   const a=document.createElement("a");
   a.href=URL.createObjectURL(blob);
