@@ -9,3 +9,8 @@ firebase-debug.log
 
 # Informe de seguridad: describe cómo explotar fallas abiertas. El repo es público.
 AUDITORIA_SEGURIDAD*.md
+
+# Copias de seguridad: tienen datos de todos los usuarios.
+respaldos/
+*.respaldo
+*.respaldo.parcial

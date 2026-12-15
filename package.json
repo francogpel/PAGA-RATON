@@ -7,7 +7,10 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "seguridad": "node pruebas/seguridad.js"
+    "seguridad": "node pruebas/seguridad.js",
+    "respaldo": "node respaldo/respaldo.js crear",
+    "restaurar": "node respaldo/respaldo.js restaurar",
+    "simulacro": "firebase emulators:exec --only firestore,auth --project demo-paga-raton --config pruebas/emuladores.json \"node pruebas/respaldo.js\""
   },
   "dependencies": {
     "dotenv": "^16.4.5",
