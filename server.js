@@ -10,18 +10,27 @@ require("dotenv").config();
 const express  = require("express");
 const crypto   = require("crypto");
 const path     = require("path");
-const fetch    = require("node-fetch");
 // API modular de firebase-admin (la única desde la v14).
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getAuth }             = require("firebase-admin/auth");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { MercadoPagoConfig, Preference, Payment } = require("mercadopago");
 
+// Para los logs: código y mensaje del error, nunca el objeto entero (puede
+// arrastrar el pedido completo, con el token de Mercado Pago adentro).
+function detalle(err) {
+  const texto = [err?.code || err?.status, err?.message || (typeof err === "string" ? err : "sin detalle")].filter(Boolean).join(" ");
+  return texto.replace(/APP_USR-[\w-]+|TG-[\w-]+|Bearer\s+\S+|eyJ[\w.-]{20,}/g, "[oculto]").slice(0, 300);
+}
+
 // Una promesa rechazada que nadie atrapó (por ejemplo, dentro de una librería
 // de Google) cerraría el proceso y con él la app entera. Se registra y se sigue.
 process.on("unhandledRejection", err => {
-  console.error("Promesa rechazada sin manejar:", err?.message || err);
+  console.error("Promesa rechazada sin manejar:", detalle(err));
 });
+
+const PORT       = process.env.PORT || 3000;
+const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
 
 const app = express();
 // Sin CORS a propósito: la app y la API viven en el mismo dominio, así que
@@ -65,12 +74,28 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  // Las respuestas de la API tienen datos de salas y usuarios: que ningún
+  // navegador ni intermediario las guarde.
+  if (req.path.startsWith("/api/")) res.setHeader("Cache-Control", "no-store");
   next();
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// HTTPS OBLIGATORIO
+// Render ya redirige; esto lo mantiene si algún día cambia el hosting. El destino
+// sale de PUBLIC_URL y no del Host del pedido, que lo puede inventar cualquiera.
+// ═══════════════════════════════════════════════════════════════════════════════
+app.use((req, res, next) => {
+  const protocolo = (req.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  if (protocolo !== "http" || !PUBLIC_URL.startsWith("https://")) return next();
+  if (req.method === "GET" || req.method === "HEAD") return res.redirect(301, PUBLIC_URL + req.originalUrl);
+  res.status(403).json({ error: "Esta app solo funciona con HTTPS." });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // LÍMITE DE PEDIDOS POR IP (en memoria; alcanza para una sola instancia)
-// Render está detrás de Cloudflare: la IP real viene en cf-connecting-ip.
+// Render está detrás de Cloudflare: la IP real viene en cf-connecting-ip. No se
+// puede falsificar: Cloudflare rechaza con 403 los pedidos que ya la traen.
 // ═══════════════════════════════════════════════════════════════════════════════
 const ipDe = req => req.get("cf-connecting-ip") || req.ip || "?";
 
@@ -90,6 +115,7 @@ function limitePorIp(maximo, ventanaMs, { clave = ipDe, soloSi = null } = {}) {
     if (soloSi) res.on("finish", () => { if (soloSi(res)) h.n++; });
     else h.n++;
     if (h.n > maximo) {
+      if (!h.avisado) { h.avisado = true; audit("limite_superado", { ruta: req.baseUrl + req.path.slice(0, 80), metodo: req.method, uid: req.user?.uid || "" }, req); }
       res.setHeader("Retry-After", Math.ceil((h.hasta - ahora) / 1000));
       return res.status(429).json({ error: "Demasiados pedidos. Esperá un minuto y volvé a intentar." });
     }
@@ -99,6 +125,7 @@ function limitePorIp(maximo, ventanaMs, { clave = ipDe, soloSi = null } = {}) {
 app.use("/api/csp-report",        limitePorIp(30, 60_000));
 app.use("/api/rooms/:roomId/pay", limitePorIp(30, 60_000));
 app.use("/api/webhook",           limitePorIp(300, 60_000));
+app.use("/api/mp-oauth/callback", limitePorIp(20, 60_000));
 app.use("/api/",                  limitePorIp(600, 60_000));
 
 // Salas que no existen: mirar una sala real no suma, probar códigos al voleo sí.
@@ -108,6 +135,7 @@ const limiteSalasInexistentes = limitePorIp(60, 60_000, { soloSi: res => res.sta
 const porCuenta = { clave: req => req.user.uid };
 const limiteCrearSalas = limitePorIp(30, 3600_000, porCuenta);
 const limiteConexionMp = limitePorIp(30, 3600_000, porCuenta);
+const limiteSesiones   = limitePorIp(10, 3600_000, porCuenta);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // BLOQUE 0: PROXY DEL MANEJADOR DE AUTENTICACIÓN
@@ -144,14 +172,13 @@ if (process.env.AUTH_HANDLER_PROPIO === "true") app.use(["/__/auth", "/__/fireba
       redirect: "manual",
     });
     res.status(respuesta.status);
-    for (const [k, v] of Object.entries(respuesta.headers.raw())) {
-      if (["content-encoding", "transfer-encoding", "content-length", "connection"].includes(k.toLowerCase())) continue;
-      res.setHeader(k, v.length === 1 ? v[0] : v);
+    for (const [k, v] of respuesta.headers) {
+      if (["content-encoding", "transfer-encoding", "content-length", "connection", "set-cookie"].includes(k)) continue;
+      res.setHeader(k, v);
     }
-    const cuerpo = await respuesta.buffer();
-    res.send(cuerpo);
+    res.send(Buffer.from(await respuesta.arrayBuffer()));
   } catch (err) {
-    console.error("Error reenviando el manejador de auth:", err);
+    console.error("Error reenviando el manejador de auth:", detalle(err));
     res.status(502).send("No se pudo contactar a Firebase Auth");
   }
 });
@@ -171,11 +198,9 @@ app.post("/api/csp-report",
     res.sendStatus(204);
   });
 
-app.use(express.json());
-app.use(express.static(path.join(__dirname, "public")));
-
-const PORT       = process.env.PORT || 3000;
-const PUBLIC_URL = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
+// Una sala de 100 personas ocupa menos de 20 KB: nada legítimo pasa de 50.
+app.use(express.json({ limit: "50kb" }));
+app.use(express.static(path.join(__dirname, "public"), { dotfiles: "ignore" }));
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // BLOQUE 1: FIREBASE ADMIN + FIRESTORE
@@ -204,63 +229,20 @@ try {
   db = getFirestore();
 } catch (e) {
   console.warn("⚠️  Firebase/Firestore NO configurado. La app necesita esto para guardar salas.");
-  console.warn("    Detalle:", e.message);
+  // El mensaje de JSON.parse cita un pedazo del texto: acá sería la clave privada.
+  console.warn("    Detalle:", e instanceof SyntaxError ? "FIREBASE_SERVICE_ACCOUNT_JSON no es un JSON válido en base64" : detalle(e));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // BLOQUE 1b: CUENTA DE ADMINISTRADOR (panel de usuarios)
 //
-// 🔧 ESTE REPOSITORIO ES PÚBLICO. Nunca hardcodear acá la contraseña real.
-//    ADMIN_SEED_PASSWORD solo se usa UNA VEZ, para crear la cuenta si todavía
-//    no existe — después de eso Firebase ya tiene su propia contraseña y esta
-//    variable no vuelve a tocarla. Cambiala por una fuerte con "¿Olvidaste la
-//    clave?" apenas entres la primera vez. Si falta la variable, la cuenta
-//    simplemente no se crea sola (ver el aviso en los logs).
+// 🔒 Esta cuenta entra SOLO con Google (ver requireAdmin). Su email es público
+//    (está en este repo) y con una contraseña floja cualquiera podría probar
+//    hasta entrar; con Google la protege la verificación en dos pasos.
+//    Por eso el servidor ya no crea la cuenta ni le pone contraseña:
+//    ADMIN_SEED_PASSWORD dejó de existir.
 // ═══════════════════════════════════════════════════════════════════════════════
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "infinitysolutions.arg@gmail.com").toLowerCase();
-// Sin valor por defecto A PROPÓSITO: este repo es público, así que ninguna
-// contraseña real puede vivir en el código. Se configura UNA SOLA VEZ como
-// variable de entorno en Render (o en .env local) antes del primer arranque;
-// si no está seteada, directamente no se crea la cuenta sola.
-const ADMIN_SEED_PASSWORD = process.env.ADMIN_SEED_PASSWORD || "";
-
-// Resultado del último arranque (solo queda en los logs).
-let adminBootstrap = "pendiente";
-
-// Mientras ADMIN_SEED_PASSWORD esté cargada, la cuenta admin queda con ESA
-// contraseña en cada arranque: si no existe la crea, y si ya existía (por
-// ejemplo porque alguna vez se registró ese email desde la app) le pisa la
-// contraseña. Así el resultado es siempre predecible.
-//
-// ⚠️  Por eso, una vez que entres: cambiá la contraseña y BORRÁ la variable
-//     de Render. Si la dejás, cada reinicio vuelve a ponerle la de la variable.
-async function ensureAdminAccount() {
-  if (!db) { adminBootstrap = "sin-firebase"; return; }
-  if (!ADMIN_SEED_PASSWORD) {
-    adminBootstrap = "sin-variable";
-    console.warn("⚠️  Falta ADMIN_SEED_PASSWORD: no se toca la cuenta admin.");
-    return;
-  }
-  try {
-    let user = null;
-    try { user = await getAuth().getUserByEmail(ADMIN_EMAIL); }
-    catch (err) { if (err.code !== "auth/user-not-found") throw err; }
-
-    if (user) {
-      await getAuth().updateUser(user.uid, { password: ADMIN_SEED_PASSWORD, disabled: false, emailVerified: true });
-      adminBootstrap = "contraseña-actualizada";
-      console.log(`✅ Cuenta admin existente (${ADMIN_EMAIL}): contraseña puesta desde ADMIN_SEED_PASSWORD`);
-    } else {
-      await getAuth().createUser({ email: ADMIN_EMAIL, password: ADMIN_SEED_PASSWORD, emailVerified: true });
-      adminBootstrap = "creada";
-      console.log(`✅ Cuenta admin creada (${ADMIN_EMAIL})`);
-    }
-  } catch (err) {
-    adminBootstrap = "error: " + (err.code || err.message);
-    console.warn("⚠️  No se pudo preparar la cuenta admin:", err.message);
-  }
-}
-ensureAdminAccount();
 
 // Colecciones de Firestore
 //   rooms/{roomId}       → cada sala (con su adminUid, participantes, etc.)
@@ -291,8 +273,9 @@ for (const nombre of ["id", "roomId", "participantId"]) {
 // Los eventos que puede disparar cualquiera sin cuenta tienen un tope por hora:
 // cada registro es una escritura de Firestore, y sin tope alcanzaba con mandar
 // avisos falsos para agotar la cuota diaria y dejar la app sin guardar pagos.
-const EVENTOS_CON_TOPE = new Set(["csp_violacion", "webhook_firma", "webhook_rechazado", "oauth_state_invalido", "panel_admin_denegado"]);
-const TOPE_POR_HORA = 100;
+const EVENTOS_CON_TOPE = new Set(["csp_violacion", "webhook_firma", "webhook_rechazado", "oauth_state_invalido", "panel_admin_denegado",
+  "limite_superado", "sesion_invalida", "admin_sin_google", "acceso_a_sala_ajena"]);
+const TOPE_POR_HORA = 40; // 9 eventos × 40 × 24 h: bien por debajo de las 20.000 escrituras diarias gratis
 const usoDelTope = new Map();
 function superaElTope(evento) {
   if (!EVENTOS_CON_TOPE.has(evento)) return false;
@@ -318,18 +301,33 @@ async function requireAdmin(req, res, next) {
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
   if (!token) return res.status(401).json({ error: "No autorizado — token faltante" });
   try {
-    req.idToken = token;
-    req.user = await getAuth().verifyIdToken(token);
-    next();
-  } catch {
-    res.status(401).json({ error: "Token inválido o expirado" });
+    // true: además de la firma y el vencimiento, se comprueba que la sesión siga
+    // viva. Cambiar la contraseña, cerrar sesión en todos los dispositivos o
+    // deshabilitar la cuenta corta el acceso en el momento, no a la hora.
+    req.user = await getAuth().verifyIdToken(token, true);
+  } catch (err) {
+    audit("sesion_invalida", { motivo: String(err?.code || "").slice(0, 60), ruta: req.path.slice(0, 80) }, req);
+    return res.status(401).json({ error: "Tu sesión ya no es válida. Volvé a ingresar." });
   }
+  // La cuenta admin, solo con Google: ver BLOQUE 1b.
+  if ((req.user.email || "").toLowerCase() === ADMIN_EMAIL && req.user.firebase?.sign_in_provider !== "google.com") {
+    audit("admin_sin_google", { uid: req.user.uid, ruta: req.path.slice(0, 80) }, req);
+    return res.status(403).json({ error: "Por seguridad, esta cuenta entra solo con Google. Cerrá sesión y tocá «Continuar con Google»." });
+  }
+  next();
+}
+
+// Para cobrar hay que tener el email verificado: sin esto cualquiera podía
+// registrarse con el email de otra persona y mandar links de pago en su nombre.
+function requireEmailVerificado(req, res, next) {
+  if (req.user.email_verified === true) return next();
+  res.status(403).json({ error: "Verificá tu email antes de seguir: te mandamos un link a tu casilla.", codigo: "email_sin_verificar" });
 }
 
 // Como requireAdmin, pero además exige que el email coincida con ADMIN_EMAIL.
 // Se usa SOLO para el panel de usuarios: tener sesión no alcanza, hay que ser
 // el admin del panel.
-async function requireSuperAdmin(req, res, next) {
+function requireSuperAdmin(req, res, next) {
   const email = (req.user?.email || "").toLowerCase();
   // El email solo prueba identidad si está VERIFICADO. El registro con email y
   // contraseña no verifica nada: sin este chequeo, cualquiera podría crear una
@@ -339,13 +337,6 @@ async function requireSuperAdmin(req, res, next) {
   if (email !== ADMIN_EMAIL || req.user?.email_verified !== true) {
     audit("panel_admin_denegado", { uid: req.user?.uid || "", email }, req);
     return res.status(403).json({ error: "No tenés permiso para ver esto" });
-  }
-  // Para el panel también se exige que la sesión no haya sido revocada
-  // (cambio de contraseña, cuenta deshabilitada o "cerrar todas las sesiones").
-  try {
-    await getAuth().verifyIdToken(req.idToken, true);
-  } catch {
-    return res.status(401).json({ error: "Tu sesión ya no es válida. Volvé a ingresar." });
   }
   next();
 }
@@ -412,8 +403,8 @@ async function renovarTokenMp(ref, data) {
     return nuevo;
   } catch (err) {
     // Se sigue con el token actual: si todavía no venció, cobra igual.
-    console.error("No se pudo renovar el token de MP:", err.message);
-    audit("mp_token_no_renovado", { uid: ref.id, error: String(err.message).slice(0, 200) });
+    console.error("No se pudo renovar el token de MP:", detalle(err));
+    audit("mp_token_no_renovado", { uid: ref.id, error: detalle(err) });
     return data;
   }
 }
@@ -515,7 +506,7 @@ app.get("/api/config", (req, res) => {
     //         https://<nuestro-dominio>/__/auth/handler
     //     Sin eso Google responde 400 redirect_uri_mismatch y NADIE entra.
     authDomain: process.env.AUTH_HANDLER_PROPIO === "true"
-      ? (req.get("host") || process.env.FIREBASE_AUTH_DOMAIN || "")
+      ? new URL(PUBLIC_URL).host
       : (process.env.FIREBASE_AUTH_DOMAIN || ""),
     projectId:  process.env.FIREBASE_PROJECT_ID  || "",
   });
@@ -528,7 +519,7 @@ app.get("/api/rooms/:id", limiteSalasInexistentes, async (req, res) => {
     if (!doc.exists) return res.status(404).json({ error: "Sala no encontrada" });
     res.json(publicRoom(doc.data()));
   } catch (err) {
-    console.error("Error obteniendo sala:", err);
+    console.error("Error obteniendo sala:", detalle(err));
     res.status(500).json({ error: "Error del servidor" });
   }
 });
@@ -545,7 +536,7 @@ app.get("/api/rooms/:id", limiteSalasInexistentes, async (req, res) => {
 //    terminar una autorización con SU cuenta de MP poniendo el uid de otro
 //    organizador: los cobros de esa persona pasaban a su cuenta.
 const STATE_VIGENCIA_MS = 10 * 60 * 1000;
-app.get("/api/mp-oauth/url", requireAdmin, limiteConexionMp, async (req, res) => {
+app.get("/api/mp-oauth/url", requireAdmin, requireEmailVerificado, limiteConexionMp, async (req, res) => {
   const clientId = process.env.MP_CLIENT_ID || "";
   if (!clientId) return res.status(500).json({ error: "MP_CLIENT_ID no configurado en .env" });
   try {
@@ -561,7 +552,7 @@ app.get("/api/mp-oauth/url", requireAdmin, limiteConexionMp, async (req, res) =>
     });
     res.json({ url: `https://auth.mercadopago.com/authorization?${params}` });
   } catch (err) {
-    console.error("Error preparando OAuth MP:", err);
+    console.error("Error preparando OAuth MP:", detalle(err));
     res.status(500).json({ error: "No se pudo iniciar la conexión con Mercado Pago" });
   }
 });
@@ -632,7 +623,7 @@ app.get("/api/mp-oauth/callback", async (req, res) => {
 
     res.redirect(`/?mp_connected=true`);
   } catch (err) {
-    console.error("Error en OAuth MP:", err);
+    console.error("Error en OAuth MP:", detalle(err));
     res.redirect(`/?mp_error=oauth_failed`);
   }
 });
@@ -654,11 +645,24 @@ app.get("/api/mp-oauth/status", requireAdmin, async (req, res) => {
 app.post("/api/mp-oauth/disconnect", requireAdmin, limiteConexionMp, async (req, res) => {
   try { await tokensCol().doc(req.user.uid).delete(); }
   catch (err) {
-    console.error("Error desconectando MP:", err);
+    console.error("Error desconectando MP:", detalle(err));
     return res.status(500).json({ error: "No se pudo desconectar Mercado Pago. Probá de nuevo." });
   }
   audit("mp_desconectado", { uid: req.user.uid }, req);
   res.json({ ok: true });
+});
+
+// Cerrar sesión en todos los dispositivos (celular perdido, sesión abierta en
+// otra PC): invalida todas las sesiones de la cuenta, incluida esta.
+app.post("/api/sesiones/cerrar", requireAdmin, limiteSesiones, async (req, res) => {
+  try {
+    await getAuth().revokeRefreshTokens(req.user.uid);
+    audit("sesiones_cerradas", { uid: req.user.uid }, req);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("Error cerrando sesiones:", detalle(err));
+    res.status(500).json({ error: "No se pudieron cerrar las sesiones. Probá de nuevo." });
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -713,7 +717,7 @@ app.get("/api/admin/users", requireAdmin, requireSuperAdmin, async (req, res) =>
 
     res.json(data);
   } catch (err) {
-    console.error("Error listando usuarios:", err);
+    console.error("Error listando usuarios:", detalle(err));
     res.status(500).json({ error: "Error del servidor" });
   }
 });
@@ -726,7 +730,7 @@ app.get("/api/rooms", requireAdmin, async (req, res) => {
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     res.json(rooms);
   } catch (err) {
-    console.error("Error listando salas:", err);
+    console.error("Error listando salas:", detalle(err));
     res.status(500).json({ error: "Error del servidor" });
   }
 });
@@ -749,7 +753,7 @@ function validarSala(body) {
 }
 
 // Crear sala (queda guardada en Firestore, asociada al admin)
-app.post("/api/rooms", requireAdmin, limiteCrearSalas, async (req, res) => {
+app.post("/api/rooms", requireAdmin, requireEmailVerificado, limiteCrearSalas, async (req, res) => {
   const { sala, error } = validarSala(req.body);
   if (error) return res.status(400).json({ error });
   const { title, total, participants } = sala;
@@ -786,7 +790,7 @@ app.post("/api/rooms", requireAdmin, limiteCrearSalas, async (req, res) => {
     audit("sala_creada", { uid, sala: id }, req);
     res.json({ ...safeRoom(room), shareUrl: `${PUBLIC_URL}/?room=${id}` });
   } catch (err) {
-    console.error("Error creando sala:", err);
+    console.error("Error creando sala:", detalle(err));
     res.status(500).json({ error: "Error del servidor" });
   }
 });
@@ -811,11 +815,12 @@ app.delete("/api/rooms/:id", requireAdmin, async (req, res) => {
       t.delete(ref);
       return { titulo: room.title };
     });
+    if (r.status === 403) audit("acceso_a_sala_ajena", { uid: req.user.uid, sala: req.params.id, accion: "borrar" }, req);
     if (r.error) return res.status(r.status).json({ error: r.error });
     audit("sala_borrada", { uid: req.user.uid, sala: req.params.id, titulo: r.titulo }, req);
     res.json({ ok: true, id: req.params.id });
   } catch (err) {
-    console.error("Error eliminando sala:", err);
+    console.error("Error eliminando sala:", detalle(err));
     res.status(500).json({ error: "Error del servidor" });
   }
 });
@@ -826,13 +831,16 @@ app.post("/api/rooms/:roomId/mark-paid/:participantId", requireAdmin, async (req
     const ref = roomsCol().doc(req.params.roomId);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: "Sala no encontrada" });
-    if (doc.data().adminUid !== req.user.uid) return res.status(403).json({ error: "No autorizado" });
+    if (doc.data().adminUid !== req.user.uid) {
+      audit("acceso_a_sala_ajena", { uid: req.user.uid, sala: req.params.roomId, accion: "marcar_pago" }, req);
+      return res.status(403).json({ error: "No autorizado" });
+    }
     const r = await marcarPagado(ref, req.params.participantId, "efectivo");
     if (!r) return res.status(404).json({ error: "Sala no encontrada" });
     if (r.cambio) audit("pago_efectivo", { uid: req.user.uid, sala: req.params.roomId, participante: req.params.participantId }, req);
     res.json(safeRoom(r.room));
   } catch (err) {
-    console.error("Error marcando pago:", err);
+    console.error("Error marcando pago:", detalle(err));
     res.status(500).json({ error: "Error del servidor" });
   }
 });
@@ -885,7 +893,7 @@ app.post("/api/rooms/:roomId/pay/:participantId", async (req, res) => {
     });
     res.json({ init_point: result.init_point });
   } catch (err) {
-    console.error("Error creando preferencia MP:", err);
+    console.error("Error creando preferencia MP:", detalle(err));
     res.status(500).json({ error: "No se pudo generar el link de pago" });
   }
 });
@@ -901,14 +909,11 @@ app.post("/api/rooms/:roomId/pay/:participantId", async (req, res) => {
 //      (nunca con el del servidor).
 //    - El cobro tiene que haber ido a la cuenta de MP de ese organizador, en
 //      pesos y por el monto de la cuota.
-//    - Firma x-signature (panel de MP → Webhooks → clave secreta), en dos pasos:
-//        1. MP_WEBHOOK_SECRET sola: se verifica y se anota en auditLog
-//           ("webhook_firma", valida true/false), pero NO se rechaza nada.
-//           Sirve para confirmar que MP firma los avisos de la notification_url
-//           de cada pago antes de depender de eso.
-//        2. Además MP_WEBHOOK_FIRMA_OBLIGATORIA=true: sin firma válida → 401.
-//      Las otras reglas de arriba ya frenan los pagos falsos; la firma suma
-//      que nadie más que MP pueda siquiera disparar el webhook.
+//    - Firma x-signature (panel de MP → Webhooks → clave secreta): con
+//      MP_WEBHOOK_SECRET cargada, un aviso de pago sin firma válida → 401.
+//      Se comprobó con pagos reales (6 y 25 de octubre de 2026) que MP firma
+//      estos avisos. Si algún día cambiara el formato y dejaran de entrar,
+//      MP_WEBHOOK_FIRMA_OBLIGATORIA=false vuelve a solo anotarlo.
 // ═══════════════════════════════════════════════════════════════════════════════
 function firmaWebhookValida(req, secreto) {
   const partes = {};
@@ -927,23 +932,23 @@ function firmaWebhookValida(req, secreto) {
 }
 
 app.post("/api/webhook", async (req, res) => {
-  const secreto = process.env.MP_WEBHOOK_SECRET || "";
-  if (secreto) {
-    const valida = firmaWebhookValida(req, secreto);
-    audit("webhook_firma", {
-      valida, conFirma: !!req.get("x-signature"),
-      tipo: String(req.query.type || req.query.topic || req.body?.type || "").slice(0, 40),
-      conSala: !!req.query.roomId,
-    }, req);
-    if (!valida && process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA === "true") return res.sendStatus(401);
-  }
   try {
+    const texto     = v => typeof v === "string" || typeof v === "number" ? String(v) : "";
     const topic     = req.query.topic || req.query.type || req.body?.type;
-    const paymentId = String(req.query["data.id"] || req.body?.data?.id || "");
-    const roomId    = String(req.query.roomId || "");
-    // Avisos que no son de pagos (o sin sala) no tienen nada que hacer acá.
+    const paymentId = texto(req.query["data.id"] || req.body?.data?.id);
+    const roomId    = texto(req.query.roomId);
+    // Avisos que no son de pagos (o sin sala) no tienen nada que hacer acá. Van
+    // antes que la firma: MP manda cada pago también en un formato viejo que no
+    // se puede validar, y un 401 haría que lo reintente durante días.
     if (topic !== "payment" || !/^\d{1,24}$/.test(paymentId) || !ID_VALIDO.test(roomId))
       return res.sendStatus(200);
+
+    const secreto = process.env.MP_WEBHOOK_SECRET || "";
+    if (secreto && !firmaWebhookValida(req, secreto)) {
+      const exigir = process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA !== "false";
+      audit("webhook_firma", { valida: false, conFirma: !!req.get("x-signature"), rechazado: exigir, sala: roomId, pago: paymentId }, req);
+      if (exigir) return res.sendStatus(401);
+    }
 
     const ref  = roomsCol().doc(roomId);
     const snap = await ref.get();
@@ -997,9 +1002,23 @@ app.post("/api/webhook", async (req, res) => {
   } catch (err) {
     // 500 → Mercado Pago reintenta más tarde (antes se respondía 200 de entrada
     // y un error dejaba el pago sin marcar para siempre).
-    console.error("Error en webhook MP:", err.message);
+    console.error("Error en webhook MP:", detalle(err));
     res.sendStatus(500);
   }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ERRORES
+// Sin esto Express muestra el error con las rutas internas del servidor cuando
+// falta NODE_ENV=production. Acá nunca salen, esté como esté esa variable.
+// ═══════════════════════════════════════════════════════════════════════════════
+app.use("/api", (req, res) => res.status(404).json({ error: "No existe" }));
+app.use((req, res) => res.status(404).type("text").send("No existe"));
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error("Error sin manejar:", detalle(err));
+  res.status(status).json({ error: status === 413 ? "El pedido es demasiado grande." : status === 500 ? "Error del servidor" : "Pedido inválido" });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1016,7 +1035,7 @@ if (require.main === module) {
     console.log(`  Firestore:  ${db ? "✅ conectado (salas persistentes)" : "❌ FALTA — las salas no se guardarán"}`);
     console.log(`  MP OAuth:   ${process.env.MP_CLIENT_ID ? "✅" : "❌ falta MP_CLIENT_ID"}`);
     console.log(`  Firma MP:   ${!process.env.MP_WEBHOOK_SECRET ? "⚠️  falta MP_WEBHOOK_SECRET (no se verifica)"
-      : process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA === "true" ? "✅ se exige x-signature" : "👀 se verifica y se anota, sin rechazar"}\n`);
+      : process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA !== "false" ? "✅ se exige x-signature" : "👀 se verifica y se anota, sin rechazar"}\n`);
   });
 }
 

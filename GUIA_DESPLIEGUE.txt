@@ -87,11 +87,11 @@ PARTE 2 — MERCADO PAGO: CREDENCIALES BÁSICAS
    elegí "Pagos online" o "Checkout Pro" (cualquiera de las opciones
    de pago con redirección sirve).
 
-10. Una vez creada la aplicación, andá a la sección "Credenciales de
-    producción" (o "Credenciales de prueba" si querés probar primero
-    sin plata real) y copiá el Access Token:
+10. Dentro de la aplicación, entrá a "Webhooks" y copiá la "Clave secreta".
+    Con ella el servidor comprueba que los avisos de pago los manda
+    Mercado Pago y no otra persona:
 
-      Access Token: ___________________________  → MP_ACCESS_TOKEN
+      Clave secreta: ___________________________  → MP_WEBHOOK_SECRET
 
 
 PARTE 3 — MERCADO PAGO: OAUTH (para conectar la cuenta del admin)
@@ -198,7 +198,7 @@ PARTE 5 — DESPLEGAR EN RENDER
       PUBLIC_URL                      → (dejalo vacío por ahora, o poné
                                           cualquier texto, lo vas a
                                           corregir en el paso 22)
-      MP_ACCESS_TOKEN                 → (del paso 10)
+      MP_WEBHOOK_SECRET               → (del paso 10)
       MP_CLIENT_ID                    → (del paso 11)
       MP_CLIENT_SECRET                → (del paso 11)
       FIREBASE_API_KEY                → (del paso 5)

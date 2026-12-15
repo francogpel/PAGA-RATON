@@ -585,7 +585,9 @@ const S = {
 };
 
 const urlParams   = new URLSearchParams(location.search);
-const roomParam   = urlParams.get("room");
+const roomRaw     = urlParams.get("room");
+// Solo códigos con forma de sala: con "../" se podía apuntar a otra ruta.
+const roomParam   = !roomRaw ? null : /^[A-Za-z0-9]{1,32}$/.test(roomRaw) ? roomRaw : "0";
 const mpConnected = urlParams.get("mp_connected");
 
 async function initFirebase(){
@@ -593,6 +595,7 @@ async function initFirebase(){
     const cfg = await fetch("/api/config").then(r=>r.json());
     if(!cfg.apiKey){ S.authReady=true; startApp(); return; }
     firebase.initializeApp(cfg);
+    firebase.auth().languageCode="es"; // mails y páginas de recuperación en español
     applyPersistence(); // dejarla lista de entrada, para no esperarla en el clic
 
     // Al volver de un login por redirección (el que usa el celular) acá
@@ -624,10 +627,19 @@ function startApp(){
 async function getToken(){ return S.user ? S.user.getIdToken() : ""; }
 async function authFetch(url,opts={}){
   const token = await getToken();
-  return fetch(url,{...opts,headers:{"Content-Type":"application/json",...(token?{Authorization:`Bearer ${token}`}:{}),...opts.headers}});
+  const res = await fetch(url,{...opts,headers:{"Content-Type":"application/json",...(token?{Authorization:`Bearer ${token}`}:{}),...opts.headers}});
+  if(res.status===401 && S.user) sesionVencida();
+  return res;
+}
+// El servidor ya no acepta esta sesión (se cerró desde otro dispositivo, cambió
+// la contraseña…). A quien está pagando con un link no se lo saca de la sala.
+function sesionVencida(){
+  if(roomParam){ firebase.auth().signOut(); S.user=null; return; }
+  S.authError="Tu sesión se cerró. Volvé a ingresar.";
+  signOut();
 }
 async function signInGoogle(){
-  setAuthErr("");
+  S.authError=""; setAuthErr("");
   const provider = new firebase.auth.GoogleAuthProvider();
 
   // Popup en todos lados, también en el celular.
@@ -665,29 +677,63 @@ async function signInGoogle(){
     setAuthErr(authErrMsg(e.code));
   }
 }
+// Contraseña de una cuenta nueva: devuelve qué le falta, o "" si está bien.
+function claveDebil(pass,email){
+  if(pass.length<8) return "La contraseña debe tener al menos 8 caracteres";
+  if(!/[a-záéíóúñ]/i.test(pass)||!/[^a-záéíóúñ]/i.test(pass)) return "Combiná letras con números o símbolos";
+  if(new Set(pass.toLowerCase()).size<5) return "Esa contraseña es muy fácil de adivinar";
+  const usuario=email.split("@")[0].toLowerCase();
+  if(usuario.length>3&&pass.toLowerCase().includes(usuario)) return "No uses tu email como contraseña";
+  return "";
+}
 async function signInEmail(isSignup){
-  setAuthErr("");
+  S.authError=""; setAuthErr("");
   syncRemember();
   await applyPersistence(); // acá el await no molesta: no se abre ninguna ventana
   const email=document.getElementById("inp-email")?.value.trim();
   const pass=document.getElementById("inp-pass")?.value;
   if(!email||!pass) return setAuthErr("Completá email y contraseña");
+  const floja=isSignup&&claveDebil(pass,email);
+  if(floja) return setAuthErr(floja);
   setAuthBusy(true, isSignup?"Creando tu cuenta…":"Entrando…");
   try{
-    if(isSignup) await firebase.auth().createUserWithEmailAndPassword(email,pass);
+    if(isSignup){
+      const alta=await firebase.auth().createUserWithEmailAndPassword(email,pass);
+      alta.user.sendEmailVerification().catch(()=>{}); // si falla, se reenvía desde el inicio
+    }
     else         await firebase.auth().signInWithEmailAndPassword(email,pass);
     // De acá en adelante sigue onAuthStateChanged: carga las salas y navega.
   }catch(e){ setAuthBusy(false); setAuthErr(authErrMsg(e.code)); }
 }
+// Email sin verificar: se puede mirar la app, pero no cobrar.
+async function reenviarVerificacion(){
+  try{ await S.user.sendEmailVerification(); alert(`Te mandamos un mail a ${S.user.email}. Tocá el link y volvé acá. Si no aparece, fijate en spam.`); }
+  catch(e){ alert(e.code==="auth/too-many-requests"?"Ya te mandamos uno hace poco. Fijate en spam o probá en unos minutos.":"No se pudo mandar el mail. Probá de nuevo."); }
+}
+async function yaVerifique(){
+  try{ await S.user.reload(); S.user=firebase.auth().currentUser; if(S.user.emailVerified) await S.user.getIdToken(true); }catch{}
+  if(!S.user?.emailVerified) alert("Todavía no figura verificado. Abrí el link del mail y volvé a tocar acá.");
+  render();
+}
+function askCerrarSesiones(){
+  S.menuOpen=false; render();
+  askConfirm({ emoji:"🔒", title:"Cerrar en todos lados", danger:true, yes:"Sí, cerrar todas",
+    text:"Se cierra tu sesión en todos los dispositivos, incluido este. Sirve si perdiste el celular o dejaste la cuenta abierta en otra PC.",
+    action:async()=>{
+      try{ const r=await authFetch("/api/sesiones/cerrar",{method:"POST"}); if(r.status===401) return; if(!r.ok) throw new Error(); signOut(); }
+      catch{ alert("No se pudieron cerrar las sesiones. Probá de nuevo."); }
+    } });
+}
 function signOut(){
   firebase.auth().signOut();
   S.user=null;S.room=null;S.myId=null;S.rooms=[];S.mpStatus=null;S.menuOpen=false;
+  S.avisoCuenta="";S.adminUsers=null;S.adminUsersError="";
   S.screen="login"; stopPolling(); render();
 }
 function authErrMsg(code){
-  const m={"auth/user-not-found":"No existe una cuenta con ese email","auth/wrong-password":"Contraseña incorrecta",
+  const m={"auth/user-not-found":"Email o contraseña incorrectos","auth/wrong-password":"Email o contraseña incorrectos","auth/user-disabled":"Esta cuenta está deshabilitada",
     "auth/invalid-credential":"Email o contraseña incorrectos","auth/email-already-in-use":"Ya existe una cuenta con ese email",
-    "auth/weak-password":"La contraseña debe tener al menos 6 caracteres","auth/invalid-email":"Email inválido",
+    "auth/weak-password":"La contraseña es muy débil: usá 8 caracteres o más","auth/invalid-email":"Email inválido",
     "auth/popup-closed-by-user":"","auth/cancelled-popup-request":"","auth/user-cancelled":"",
     "auth/popup-blocked":"Tu navegador bloqueó la ventana de Google. Probá de nuevo.",
     "auth/network-request-failed":"Sin conexión. Revisá internet y probá de nuevo.",
@@ -724,6 +770,7 @@ async function loadAdminData(){
   try{
     const [roomsRes,mpRes]=await Promise.all([authFetch("/api/rooms"),authFetch("/api/mp-oauth/status")]);
     if(roomsRes.ok) S.rooms=await roomsRes.json();
+    S.avisoCuenta=roomsRes.status===403?(await roomsRes.json()).error||"":"";
     if(mpRes.ok)    S.mpStatus=await mpRes.json();
   }catch{}
   })();
@@ -835,7 +882,7 @@ function authFieldsHTML(isSignup){
           <input id="inp-pass" type="password" placeholder="${isSignup?"Creá una contraseña":"Tu contraseña secreta"}" autocomplete="${isSignup?"new-password":"current-password"}" onkeydown="if(event.key==='Enter')signInEmail(${isSignup})"/>
           <button class="eye" id="btn-eye" type="button" aria-label="Mostrar contraseña" onclick="togglePass()">${ICON_EYE}</button>
         </div>
-        ${isSignup?`<p class="muted" style="margin-top:8px">Mínimo 6 caracteres</p>`:""}
+        ${isSignup?`<p class="muted" style="margin-top:8px">Mínimo 8 caracteres, con letras y números</p>`:""}
       </div>
       <label class="remember">
         <input type="checkbox" id="inp-remember" ${S.remember?"checked":""}/>
@@ -871,7 +918,7 @@ function renderLogin(){
     if(!movil) wireAuthFields();
     // Un error traído desde la redirección de Google se muestra recién ahora,
     // cuando ya existe el renglón donde escribirlo.
-    if(S.authError){ setAuthErr(S.authError); S.authError=""; }
+    if(S.authError) setAuthErr(S.authError);
   },0);
   return `
     <div class="login-split">
@@ -941,7 +988,7 @@ function setAuthTab(tab){
   if(e) S.authEmail=e.value;
   const r=document.getElementById("inp-remember");
   if(r) S.remember=r.checked;
-  S.authTab=tab;
+  S.authTab=tab; S.authError="";
   render();
 }
 // Ojito para ver la contraseña que se está tipeando.
@@ -978,8 +1025,10 @@ async function resetPassword(){
   if(!email) return setAuthErr("Escribí tu email arriba y volvé a tocar acá");
   try{
     await firebase.auth().sendPasswordResetEmail(email);
-    setAuthOk(`Te mandamos un mail a ${email} para crear una clave nueva`);
-  }catch(e){ setAuthErr(authErrMsg(e.code)); }
+  }catch(e){ if(e.code!=="auth/user-not-found") return setAuthErr(authErrMsg(e.code)); }
+  // El mismo mensaje exista o no la cuenta: si no, serviría para averiguar
+  // quién está registrado.
+  setAuthOk(`Si hay una cuenta con ${email}, te llega un mail para crear una clave nueva`);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1049,6 +1098,7 @@ function avatarMenuHTML(){
       ${isSuperAdmin()?`<button onclick="menuGo('admin')">${ic("shield")} Panel admin</button>`:""}
       ${puedeInstalar()?`<button onclick="installApp()">${ic("download")} Instalar app</button>`:""}
       <hr/>
+      <button onclick="askCerrarSesiones()">${ic("shield")} Cerrar en todos lados</button>
       <button class="danger" onclick="menuLogout()">${ic("logout")} Cerrar sesión</button>
     </div>`:""}
   </div>`;
@@ -1082,6 +1132,12 @@ function emptyRoomsHTML(){
   return `<div class="u-empty"><img src="${LOGO}" alt=""/><p style="font-weight:700;font-size:15px;margin:0">Todavía no hay salas</p><p class="sub" style="margin:6px 0 16px;font-size:13px">Creá la primera y compartí el link con tu grupo.</p><button class="u-btn primary" onclick="S.screen='setup';render()">${ic("plus",16,2.4)} Crear sala</button></div>`;
 }
 
+function avisosCuentaHTML(){
+  if(S.avisoCuenta) return `<div class="u-banner" style="margin-top:16px"><p style="margin:0;font-size:13.5px;line-height:1.5">🔒 ${esc(S.avisoCuenta)}</p></div>`;
+  if(!S.user||S.user.emailVerified) return "";
+  return `<div class="u-banner" style="margin-top:16px;flex-wrap:wrap"><div style="flex:1;min-width:200px"><p style="margin:0;font-weight:700;font-size:14px">Verificá tu email</p><p class="sub" style="margin:2px 0 0;font-size:12.5px;overflow-wrap:anywhere">Tocá el link que mandamos a ${esc(S.user.email||"")}. Lo necesitás para crear salas y cobrar.</p></div><div style="display:flex;gap:8px"><button class="u-btn sm" onclick="reenviarVerificacion()">Reenviar</button><button class="u-btn primary sm" onclick="yaVerifique()">Ya lo hice</button></div></div>`;
+}
+
 function renderHome(){
   const st=S.rooms.map(roomStats);
   const abiertas=st.filter(s=>!s.allPaid).length;
@@ -1095,6 +1151,7 @@ function renderHome(){
       <h1 class="u-h1" style="margin-top:6px">Hola${firstName()?", "+esc(firstName()):""} 👋</h1>
       <p class="sub" style="margin-top:6px">${abiertas?`Tenés ${abiertas} sala${abiertas!==1?"s":""} esperando que paguen.`:"Armá una sala y que nadie se haga el ratón."}</p>
     </div>
+    ${avisosCuentaHTML()}
     <div class="u-stats" style="margin-top:20px">
       <div class="u-stat"><p class="u-kicker">Por cobrar</p><p class="v accent">${money(porCobrar)}</p></div>
       <div class="u-stat"><p class="u-kicker">Cobrado</p><p class="v green">${money(cobrado)}</p></div>
@@ -1357,7 +1414,7 @@ async function doPay(participantId,isAdminStr){
   if(S.loadingId)return;
   if(isAdminStr==="true"){const p=S.room.participants.find(x=>x.id===participantId);askMarkPaid(participantId,p?.name||"");return;}
   S.loadingId=participantId;render();
-  try{const res=await fetch(`/api/rooms/${S.room.id}/pay/${participantId}`,{method:"POST",headers:{"Content-Type":"application/json"}});const data=await res.json();if(data.init_point)window.open(data.init_point,"_blank");else alert(data.error||"No se pudo generar el link de pago.");}
+  try{const res=await fetch(`/api/rooms/${S.room.id}/pay/${participantId}`,{method:"POST",headers:{"Content-Type":"application/json"}});const data=await res.json();if(data.init_point)window.open(data.init_point,"_blank","noopener");else alert(data.error||"No se pudo generar el link de pago.");}
   catch{alert("Error al generar el link de pago.");}
   S.loadingId=null;render();
 }
@@ -1615,7 +1672,7 @@ async function loadAdminUsers(){
   render();
   try{
     const res=await authFetch("/api/admin/users");
-    if(res.status===403){ S.adminUsersError="No tenés permiso para ver esta lista."; }
+    if(res.status===403){ S.adminUsersError=(await res.json().catch(()=>({}))).error||"No tenés permiso para ver esta lista."; }
     else if(!res.ok){ S.adminUsersError="No se pudo cargar la lista de usuarios."; }
     else{ S.adminUsers=await res.json(); }
   }catch{ S.adminUsersError="Error de conexión al pedir los usuarios."; }

@@ -9,13 +9,12 @@ const path   = require("path");
 const http   = require("http");
 
 // ─── Entorno fijo: nunca el .env real ─────────────────────────────────────────
-process.env.NODE_ENV = "production";
+process.env.NODE_ENV = process.env.PROBAR_MODO || "development"; // el peor caso: modo desarrollo en el servidor
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = Buffer.from("{}").toString("base64");
-process.env.PUBLIC_URL = "http://localhost";
+process.env.PUBLIC_URL = "https://paga.test";
 process.env.MP_CLIENT_ID = "cliente";
 process.env.MP_CLIENT_SECRET = "SECRETO-CLIENTE";
 process.env.ADMIN_EMAIL = "admin@prueba.test";
-process.env.ADMIN_SEED_PASSWORD = "";
 process.env.MP_WEBHOOK_SECRET = "secreto-webhook";
 process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA = "";
 process.env.AUTH_HANDLER_PROPIO = "";
@@ -79,37 +78,49 @@ const usuarios = {
   "tok-mallo": { uid: "mallo", email: "mallo@prueba.test", email_verified: true, role: "admin", admin: true },
   "tok-falso-admin": { uid: "fa", email: "admin@prueba.test", email_verified: false },
   "tok-admin": { uid: "adm", email: "admin@prueba.test", email_verified: true },
+  "tok-admin-clave": { uid: "adm", email: "admin@prueba.test", email_verified: true, firebase: { sign_in_provider: "password" } },
+  "tok-sin-verificar": { uid: "nuevo", email: "nuevo@prueba.test", email_verified: false, firebase: { sign_in_provider: "password" } },
+  "tok-robado": { uid: "robado", email: "robado@prueba.test", email_verified: true },
 };
+const revocados = new Set();          // uid con las sesiones cerradas
 const pagos = new Map();              // id → { token, ...datos del pago }
-let ultimaPreferencia = null, alRenovar = async () => {};
+let ultimaPreferencia = null, mpCaido = null, alRenovar = async () => {};
 const simulados = {
   "dotenv": { config() {} },
   "firebase-admin/app": { initializeApp() {}, cert: x => x },
   "firebase-admin/auth": { getAuth: () => ({
-    verifyIdToken: async t => { if (!usuarios[t]) throw new Error("inválido"); return { ...usuarios[t] }; },
+    verifyIdToken: async (t, comprobarRevocacion) => {
+      const u = usuarios[t];
+      if (!u) throw Object.assign(new Error("inválido"), { code: "auth/argument-error" });
+      if (comprobarRevocacion && revocados.has(u.uid)) throw Object.assign(new Error("revocado"), { code: "auth/id-token-revoked" });
+      return { firebase: { sign_in_provider: "google.com" }, ...u };
+    },
+    revokeRefreshTokens: async uid => { revocados.add(uid); },
     listUsers: async () => ({ users: [] }),
   }) },
   "firebase-admin/firestore": { getFirestore: () => dbFalsa, FieldValue: { delete: () => null } },
   "mercadopago": {
     MercadoPagoConfig: class { constructor(c) { this.t = c.accessToken; } },
-    Preference: class { async create({ body }) { ultimaPreferencia = body; return { init_point: "https://mp.test/pagar" }; } },
+    Preference: class { async create({ body }) { if (mpCaido) throw mpCaido; ultimaPreferencia = body; return { init_point: "https://mp.test/pagar" }; } },
     Payment: class {
       constructor(c) { this.t = c.t; }
       async get({ id }) { const p = pagos.get(String(id)); if (!p || p.token !== this.t) throw new Error("404"); return copia(p); }
     },
   },
-  "node-fetch": async (url, o) => {
-    if (String(url).endsWith("/oauth/token")) {
-      if (o.body.get("grant_type") === "refresh_token") await alRenovar();
-      return { status: 200, json: async () => ({ access_token: "MP-NUEVO", refresh_token: "R2", user_id: 999, expires_in: 15552000 }) };
-    }
-    return { status: 200, json: async () => ({ nickname: "CUENTA" }) };
-  },
+};
+globalThis.fetch = async (url, o) => {
+  if (String(url).endsWith("/oauth/token")) {
+    if (o.body.get("grant_type") === "refresh_token") await alRenovar();
+    return { status: 200, json: async () => ({ access_token: "MP-NUEVO", refresh_token: "R2", user_id: 999, expires_in: 15552000 }) };
+  }
+  return { status: 200, json: async () => ({ nickname: "CUENTA" }) };
 };
 const cargar = Module._load;
 Module._load = function (pedido, ...r) { return simulados[pedido] || cargar.call(this, pedido, ...r); };
 const silencio = () => {}; const log = console.log;
-console.log = console.warn = console.error = silencio;
+const registros = [];                 // lo que iría a los logs del servidor
+console.log = silencio;
+console.warn = console.error = (...a) => registros.push(a.map(x => x instanceof Error ? x.stack : typeof x === "object" ? JSON.stringify(x) : String(x)).join(" "));
 const app = require(path.join(__dirname, "..", "server.js"));
 
 // ─── Utilidades ───────────────────────────────────────────────────────────────
@@ -142,7 +153,14 @@ async function crearSala(token, n = 3, totalSala = 3000) {
   const r = await pedir("POST", "/api/rooms", { token, cuerpo: { title: "Asado", total: totalSala, participants: Array.from({ length: n }, (_, i) => `P${i + 1}`) } });
   return r.json;
 }
-const aviso = (sala, pago, o = {}) => pedir("POST", `/api/webhook?roomId=${sala}&type=payment&data.id=${pago}`, o);
+const firmar = (pago, secreto = "secreto-webhook") => {
+  const ts = "1700000000", v1 = crypto.createHmac("sha256", secreto).update(`id:${pago};request-id:rq;ts:${ts};`).digest("hex");
+  return { "x-signature": `ts=${ts},v1=${v1}`, "x-request-id": "rq" };
+};
+// Por defecto el aviso va bien firmado: así se prueba que aun con firma válida
+// las demás reglas frenan los pagos falsos. firma: false lo manda sin firmar.
+const aviso = (sala, pago, { firma = true, ...o } = {}) =>
+  pedir("POST", `/api/webhook?roomId=${sala}&type=payment&data.id=${pago}`, { ...o, cabeceras: { ...(firma && firmar(pago)), ...o.cabeceras } });
 const pagado = (sala, p) => fila(`rooms/${sala}`).data.participants.find(x => x.id === p).paid;
 const pagoMp = (id, sala, p, extra = {}) => pagos.set(id, { token: "MP-ANA", status: "approved", external_reference: `${sala}:${p}`, transaction_amount: 1000, currency_id: "ARS", collector_id: 111, ...extra });
 
@@ -169,11 +187,57 @@ async function main() {
   r = await pedir("POST", "/api/rooms", { token: "tok-ana", cuerpo: { title: "T", total: 100, participants: ["a", "b"], role: "admin", adminUid: "beto", id: "ROBADA", mpAccessToken: "X" } });
   prueba("campos de más (role, adminUid, id) se ignoran", r.json.adminUid === "ana" && r.json.id !== "ROBADA" && !("role" in r.json));
 
+  r = await pedir("GET", "/api/admin/users", { token: "tok-admin-clave" });
+  prueba("con la contraseña del admin (sin Google) no se entra al panel", r.status === 403 && /Google/.test(r.json.error));
+  prueba("…ni a ninguna otra ruta de esa cuenta", (await pedir("POST", "/api/mp-oauth/disconnect", { token: "tok-admin-clave" })).status === 403);
+
+  titulo("Sesiones y cuentas");
+  for (const [que, cabeceras] of [["sin token", {}], ["con un token inventado", { authorization: "Bearer inventado" }], ["con Basic", { authorization: "Basic YTpi" }]]) {
+    const rutas = [["GET", "/api/rooms"], ["POST", "/api/rooms"], ["DELETE", `/api/rooms/${sala.id}`], ["POST", `/api/rooms/${sala.id}/mark-paid/1`],
+      ["GET", "/api/mp-oauth/url"], ["GET", "/api/mp-oauth/status"], ["POST", "/api/mp-oauth/disconnect"], ["POST", "/api/sesiones/cerrar"], ["GET", "/api/admin/users"]];
+    const c = await Promise.all(rutas.map(([m, u]) => pedir(m, u, { cabeceras })));
+    prueba(`las 9 rutas privadas rechazan pedidos ${que}`, c.every(x => x.status === 401), c.map(x => x.status).join());
+  }
+  conectarMp("nuevo", "MP-NUEVO-X", "333");
+  r = await pedir("POST", "/api/rooms", { token: "tok-sin-verificar", cuerpo: { title: "T", total: 100, participants: ["a", "b"] } });
+  prueba("registrarse con el email de otro no permite crear salas para cobrar", r.status === 403 && r.json.codigo === "email_sin_verificar", r.status);
+  prueba("…ni conectar un Mercado Pago", (await pedir("GET", "/api/mp-oauth/url", { token: "tok-sin-verificar" })).status === 403);
+  const sesionAntes = (await pedir("GET", "/api/rooms", { token: "tok-robado" })).status;
+  await pedir("POST", "/api/sesiones/cerrar", { token: "tok-robado" });
+  prueba("«cerrar en todos lados» corta al instante un token robado", sesionAntes === 200 && (await pedir("GET", "/api/rooms", { token: "tok-robado" })).status === 401);
+  prueba("…sin afectar a otros usuarios", (await pedir("GET", "/api/rooms", { token: "tok-ana" })).status === 200);
+  r = await pedir("POST", "/api/rooms", { cuerpo: { title: "T" }, cabeceras: { cookie: "session=tok-ana; token=tok-ana" } });
+  prueba("CSRF: una cookie no autentica nada", r.status === 401 && !r.cabeceras["set-cookie"]);
+  r = await pedir("POST", "/api/mp-oauth/disconnect", { token: "tok-sin-verificar", cabeceras: { origin: "https://malo.test" } });
+  prueba("CORS: otro sitio no puede leer las respuestas", !Object.keys(r.cabeceras).some(k => k.startsWith("access-control")));
+  r = await pedir("OPTIONS", "/api/rooms", { cabeceras: { origin: "https://malo.test", "access-control-request-method": "POST", "access-control-request-headers": "authorization" } });
+  prueba("CORS: el permiso previo a otro sitio se niega", !Object.keys(r.cabeceras).some(k => k.startsWith("access-control")));
+
+  titulo("HTTPS, cabeceras y errores");
+  r = await pedir("GET", "/?room=ABC", { cabeceras: { "x-forwarded-proto": "http", host: "malo.test" } });
+  prueba("HTTP redirige a HTTPS, siempre al dominio propio", r.status === 301 && r.cabeceras.location === "https://paga.test/?room=ABC", r.cabeceras.location);
+  prueba("por HTTP no se aceptan datos", (await pedir("POST", "/api/rooms", { token: "tok-ana", cuerpo: {}, cabeceras: { "x-forwarded-proto": "http" } })).status === 403);
+  r = await pedir("GET", "/", { cabeceras: { "x-forwarded-proto": "https" } });
+  prueba("por HTTPS anda normal, con todas las cabeceras", r.status === 200 && ["strict-transport-security", "content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy", "permissions-policy"].every(k => r.cabeceras[k]) && !r.cabeceras["x-powered-by"]);
+  prueba("las respuestas de la API no se guardan en caché", (await pedir("GET", "/api/config")).cabeceras["cache-control"] === "no-store");
+  for (const [que, p] of [["JSON roto", pedir("POST", "/api/webhook", { cuerpo: "{roto" })], ["URL mal formada", pedir("GET", "/api/rooms/%E0%A4%A")], ["ruta inexistente", pedir("GET", "/api/debug")], ["pedido gigante", pedir("POST", "/api/webhook", { cuerpo: { x: "a".repeat(60_000) } })]]) {
+    const x = await p;
+    prueba(`${que}: error corto en JSON aun en modo desarrollo (${x.status})`, x.status >= 400 && x.status < 500 && x.json?.error && !/node_modules|server\.js|\bat /.test(x.texto), x.texto.slice(0, 120));
+  }
+  const entregados = [];
+  for (const ruta of ["/.env", "/.git/config", "/server.js", "/package.json", "/respaldos/", "/AUDITORIA_SEGURIDAD.md", "/pruebas/seguridad.js", "/..%2f.env", "/%2e%2e/server.js", "/..%5cserver.js"]) {
+    const x = await pedir("GET", ruta); if (x.status < 400) entregados.push(ruta);
+  }
+  prueba("10 archivos internos pedidos por URL: ninguno se entrega", !entregados.length, entregados.join());
+
   titulo("4. Secretos hacia el navegador");
   r = await pedir("GET", "/api/config");
   prueba("/api/config solo entrega la config pública de Firebase", Object.keys(r.json).sort().join() === "apiKey,authDomain,projectId");
   r = await pedir("POST", "/api/rooms", { token: "tok-ana", cuerpo: "{roto" });
   prueba("un JSON roto no revela rutas internas", r.status === 400 && !/node_modules|server\.js/.test(r.texto));
+  mpCaido = Object.assign(new Error("401 con Bearer APP_USR-123-SECRETO"), { config: { headers: { Authorization: "Bearer APP_USR-123-SECRETO" } } });
+  r = await pedir("POST", `/api/rooms/${sala.id}/pay/2`); mpCaido = null;
+  prueba("un error de Mercado Pago no deja el token en los logs ni en la respuesta", r.status === 500 && registros.some(x => x.includes("[oculto]")) && !registros.some(x => x.includes("SECRETO")) && !r.texto.includes("SECRETO"));
 
   titulo("6. Pagar el precio que yo quiera");
   await pedir("POST", `/api/rooms/${sala.id}/pay/1`, { cuerpo: { amount: 1, total: 1, unit_price: 1 } });
@@ -195,13 +259,14 @@ async function main() {
   prueba("cobro acreditado en otra cuenta rechazado", !pagado(sala.id, "1"));
   pagoMp("504", sala.id, "1", { status: "pending" }); await aviso(sala.id, "504");
   prueba("pago pendiente no cuenta", !pagado(sala.id, "1"));
-  process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA = "true";
   pagoMp("505", sala.id, "1");
-  prueba("con firma obligatoria, aviso sin firma → 401", (await aviso(sala.id, "505")).status === 401);
-  const ts = "1700000000", v1 = crypto.createHmac("sha256", "secreto-webhook").update(`id:505;request-id:rq;ts:${ts};`).digest("hex");
-  r = await aviso(sala.id, "505", { cabeceras: { "x-signature": `ts=${ts},v1=${v1}`, "x-request-id": "rq" } });
+  prueba("aviso sin firma → 401, sin tener que configurar nada más", (await aviso(sala.id, "505", { firma: false })).status === 401 && !pagado(sala.id, "1"));
+  prueba("aviso firmado con otra clave → 401", (await aviso(sala.id, "505", { firma: false, cabeceras: firmar("505", "otra") })).status === 401);
+  prueba("firma de otro pago reutilizada → 401", (await aviso(sala.id, "505", { firma: false, cabeceras: firmar("504") })).status === 401);
+  r = await pedir("POST", `/api/webhook?roomId=${sala.id}&topic=merchant_order&id=9`);
+  prueba("(los avisos de Mercado Pago que no se usan reciben 200 y no se reintentan)", r.status === 200);
+  r = await aviso(sala.id, "505");
   prueba("con firma correcta se acredita", r.status === 200 && pagado(sala.id, "1"));
-  process.env.MP_WEBHOOK_FIRMA_OBLIGATORIA = "";
   pagos.get("505").status = "charged_back"; await aviso(sala.id, "505");
   prueba("pagar y después desconocer el pago (contracargo) deja de figurar como pagado", !pagado(sala.id, "1"));
   pagoMp("506", sala.id, "1"); await aviso(sala.id, "506");
@@ -233,13 +298,18 @@ async function main() {
   let bien = true; for (let i = 0; i < 300; i++) bien &&= (await pedir("GET", `/api/rooms/${sala.id}`, { ip })).status === 200;
   prueba("(pero 15 amigos en el mismo wifi mirando la sala no se bloquean)", bien);
   let antes = escrituras;
-  await Promise.all(Array.from({ length: 1500 }, () => pedir("POST", `/api/webhook?roomId=${sala.id}&type=payment&data.id=1`)));
+  await Promise.all(Array.from({ length: 1500 }, (_, i) => aviso(sala.id, "1", { firma: i % 2 === 0 })));
   await Promise.all(Array.from({ length: 500 }, () => pedir("GET", "/api/mp-oauth/callback?code=x&state=y")));
   await Promise.all(Array.from({ length: 500 }, () => pedir("POST", "/api/csp-report", { cuerpo: { "csp-report": {} } })));
-  prueba("2500 pedidos anónimos desde muchas IP no agotan la cuota de escrituras", escrituras - antes <= 600, `${escrituras - antes} escrituras en Firestore`);
+  prueba("2500 pedidos anónimos desde muchas IP no agotan la cuota de escrituras", escrituras - antes <= 400, `${escrituras - antes} escrituras en Firestore`);
   antes = escrituras; c = [];
   for (let i = 0; i < 80; i++) c.push((await pedir("POST", "/api/rooms", { token: "tok-mallo", cuerpo: { title: "T", total: 100, participants: ["a", "b"] } })).status);
   prueba("una cuenta no puede crear salas sin fin cambiando de IP", c.includes(429), "80 salas seguidas sin freno");
+
+  titulo("10. Registro de actividad rara");
+  for (const ev of ["sesion_invalida", "admin_sin_google", "panel_admin_denegado", "acceso_a_sala_ajena", "webhook_firma", "webhook_rechazado", "oauth_state_invalido", "limite_superado"])
+    prueba(`queda anotado: ${ev}`, cuentaAuditoria(ev) > 0);
+  prueba("el registro no guarda tokens ni claves", !/tok-|MP-ANA|SECRETO|APP_USR/.test(JSON.stringify(listar("auditLog").docs.map(d => d.data()))));
 
   titulo("11. Script en un nombre (XSS)");
   r = await pedir("POST", "/api/rooms", { token: "tok-ana", cuerpo: { title: "<img src=x onerror=1>", total: 100, participants: ["<b>a", "b"] } });
